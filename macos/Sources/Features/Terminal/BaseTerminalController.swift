@@ -45,6 +45,15 @@ class BaseTerminalController: NSWindowController,
         didSet { surfaceTreeDidChange(from: oldValue, to: surfaceTree) }
     }
 
+    /// Window switcher overlay state, triggered by holding the fn key.
+    @Published var windowSwitcherIsShowing: Bool = false
+    @Published var windowSwitcherGroups: [WindowSwitcherGroup] = []
+    @Published var windowSwitcherHoveredSurface: UUID? = nil
+    @Published var windowSwitcherSelectedIndex: Int? = nil
+
+    /// Temporary key event monitor active while the window switcher is showing.
+    private var windowSwitcherKeyMonitor: Any? = nil
+
     /// Whether the terminal surface should focus when the mouse is over it.
     var focusFollowsMouse: Bool {
         self.derivedConfig.focusFollowsMouse
@@ -232,6 +241,11 @@ class BaseTerminalController: NSWindowController,
     }
 
     private func localEventFlagsChanged(_ event: NSEvent) -> NSEvent? {
+        // Handle fn key for window switcher before forwarding to surfaces.
+        if event.keyCode == 0x3F {
+            handleWindowSwitcherFnKey(event)
+        }
+
         // Go through all our surfaces and notify it that the flags changed.
         if let surfaceTree {
             var surfaces: [Ghostty.SurfaceView] = surfaceTree.map { $0.surface }
@@ -249,6 +263,161 @@ class BaseTerminalController: NSWindowController,
         }
 
         return event
+    }
+
+    // MARK: Window Switcher
+
+    private func handleWindowSwitcherFnKey(_ event: NSEvent) {
+        // Only the key window should respond to avoid multiple overlays.
+        guard window?.isKeyWindow == true else { return }
+
+        if event.modifierFlags.contains(.function) && !windowSwitcherIsShowing {
+            // fn pressed: snapshot all windows and show overlay.
+            windowSwitcherGroups = buildWindowSwitcherGroups()
+            windowSwitcherHoveredSurface = nil
+            // Pre-select the current window's focused surface.
+            let flat = flatSurfaces()
+            windowSwitcherSelectedIndex = flat.firstIndex(where: { $0.isFocused && $0.isCurrentWindow })
+            windowSwitcherIsShowing = true
+            installWindowSwitcherKeyMonitor()
+        } else if !event.modifierFlags.contains(.function) && windowSwitcherIsShowing {
+            // fn released: dismiss overlay and switch to selected/hovered surface.
+            removeWindowSwitcherKeyMonitor()
+
+            let flat = flatSurfaces()
+
+            // Prefer keyboard selection over hover.
+            let targetUUID: UUID?
+            if let idx = windowSwitcherSelectedIndex, idx >= 0, idx < flat.count {
+                targetUUID = flat[idx].surfaceView.uuid
+            } else {
+                targetUUID = windowSwitcherHoveredSurface
+            }
+
+            windowSwitcherIsShowing = false
+            windowSwitcherGroups = []
+            windowSwitcherHoveredSurface = nil
+            windowSwitcherSelectedIndex = nil
+
+            if let targetUUID {
+                // Find the surface view matching the UUID and focus it.
+                guard let appDelegate = NSApp.delegate as? AppDelegate else { return }
+                for w in appDelegate.terminalManager.windows {
+                    guard let tree = w.controller.surfaceTree else { continue }
+                    for leaf in tree {
+                        if leaf.surface.uuid == targetUUID {
+                            w.controller.window?.makeKeyAndOrderFront(nil)
+                            Ghostty.moveFocus(to: leaf.surface)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flat list of all selectable surfaces for keyboard navigation.
+    private func flatSurfaces() -> [(surfaceView: Ghostty.SurfaceView, isFocused: Bool, isCurrentWindow: Bool)] {
+        windowSwitcherGroups.flatMap { group in
+            group.surfaces.map { surface in
+                (surfaceView: surface.surfaceView, isFocused: surface.isFocused, isCurrentWindow: group.isCurrentWindow)
+            }
+        }
+    }
+
+    private func installWindowSwitcherKeyMonitor() {
+        windowSwitcherKeyMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown]
+        ) { [weak self] event in
+            guard let self, self.windowSwitcherIsShowing else { return event }
+            return self.handleWindowSwitcherKeyDown(event)
+        }
+    }
+
+    private func removeWindowSwitcherKeyMonitor() {
+        if let monitor = windowSwitcherKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            windowSwitcherKeyMonitor = nil
+        }
+    }
+
+    private func handleWindowSwitcherKeyDown(_ event: NSEvent) -> NSEvent? {
+        let totalCount = flatSurfaces().count
+        guard totalCount > 0 else { return event }
+
+        switch event.keyCode {
+        case 0x7E, // Up arrow
+             0x74: // Page Up (fn+Up on Apple keyboards)
+            if let current = windowSwitcherSelectedIndex {
+                windowSwitcherSelectedIndex = current <= 0
+                    ? totalCount - 1
+                    : current - 1
+            } else {
+                windowSwitcherSelectedIndex = totalCount - 1
+            }
+            windowSwitcherHoveredSurface = nil
+            return nil
+
+        case 0x7D, // Down arrow
+             0x79: // Page Down (fn+Down on Apple keyboards)
+            if let current = windowSwitcherSelectedIndex {
+                windowSwitcherSelectedIndex = current >= totalCount - 1
+                    ? 0
+                    : current + 1
+            } else {
+                windowSwitcherSelectedIndex = 0
+            }
+            windowSwitcherHoveredSurface = nil
+            return nil
+
+        default:
+            return event
+        }
+    }
+
+    private func buildWindowSwitcherGroups() -> [WindowSwitcherGroup] {
+        guard let appDelegate = NSApp.delegate as? AppDelegate else { return [] }
+
+        return appDelegate.terminalManager.windows.compactMap { w -> WindowSwitcherGroup? in
+            guard let window = w.controller.window else { return nil }
+            guard let tree = w.controller.surfaceTree else { return nil }
+
+            let windowTitle = window.title.isEmpty ? "Untitled" : window.title
+            let focusedSurface = w.controller.focusedSurface
+
+            let surfaces: [WindowSwitcherSurface] = tree.map { leaf in
+                let title = leaf.surface.title.isEmpty ? windowTitle : leaf.surface.title
+                let pwd: String? = if let p = leaf.surface.pwd {
+                    abbreviatePath(p)
+                } else {
+                    nil
+                }
+
+                return WindowSwitcherSurface(
+                    surfaceView: leaf.surface,
+                    title: title,
+                    pwd: pwd,
+                    isFocused: leaf.surface == focusedSurface
+                )
+            }
+
+            guard !surfaces.isEmpty else { return nil }
+
+            return WindowSwitcherGroup(
+                windowTitle: windowTitle,
+                tabCount: window.tabbedWindows?.count ?? 1,
+                isCurrentWindow: window.isKeyWindow,
+                surfaces: surfaces
+            )
+        }
+    }
+
+    private func abbreviatePath(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path.hasPrefix(home) {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
     }
 
     // MARK: TerminalViewDelegate
